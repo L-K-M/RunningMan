@@ -61,6 +61,9 @@ public actor RunnerLogMonitor {
     }
     private var cursors: [String: Cursor] = [:]
     private var jobs: [String: RunnerJob] = [:]
+    // A listener may be scanned before the worker log with its matching job ID.
+    // Retain only explicit identities, never a guessed match by display name.
+    private var earlyResults: [String: (outcome: JobOutcome, date: Date)] = [:]
     private var resultSources: [String: ResultSource] = [:]
     private var tails: [String: String] = [:]
     private var tailBuffers: [String: LogTailBuffer] = [:]
@@ -181,6 +184,9 @@ public actor RunnerLogMonitor {
         stepTimelines = stepTimelines.filter { runnerIDs.contains($0.key) }
         outputCaptures = outputCaptures.filter { runnerIDs.contains($0.key) }
         stepLogs = stepLogs.filter { runnerIDs.contains($0.key) }
+        for id in Array(earlyResults.keys) where jobs[id] != nil {
+            replayListenerResult(id, events: &events)
+        }
         if jobs.count > 2_000 {
             let retained = jobs.values.sorted { $0.startedAt > $1.startedAt }.prefix(2_000)
             jobs = Dictionary(uniqueKeysWithValues: retained.map { ($0.id, $0) })
@@ -385,7 +391,29 @@ public actor RunnerLogMonitor {
         return ""
     }
 
+    private func replayListenerResult(_ id: String, events: inout [ActivityEvent]) {
+        guard let pending = earlyResults.removeValue(forKey: id) else { return }
+        recordResult(id, outcome: pending.outcome, source: .listener, date: pending.date, events: &events)
+    }
+
     private func finish(_ id: String, outcome: JobOutcome, source: ResultSource, date: Date, events: inout [ActivityEvent]) {
+        guard jobs[id] != nil else {
+            guard source == .listener, id.utf8.count <= 512 else { return }
+            if let previous = earlyResults[id] {
+                if previous.outcome != .unknown && outcome == .unknown { return }
+                if previous.outcome == outcome && previous.date >= date { return }
+            } else if earlyResults.count >= 256, let oldest = earlyResults.min(by: { $0.value.date < $1.value.date }) {
+                earlyResults[oldest.key] = nil
+            }
+            earlyResults[id] = (outcome, date)
+            return
+        }
+        replayListenerResult(id, events: &events)
+        recordResult(id, outcome: outcome, source: source, date: date, events: &events)
+    }
+
+    private func recordResult(_ id: String, outcome: JobOutcome, source: ResultSource,
+                              date: Date, events: inout [ActivityEvent]) {
         guard var job = jobs[id] else { return }
         let changed = job.finishedAt == nil
         // The stored result must not depend on which scan reads which line: a confirmed
@@ -397,7 +425,7 @@ public actor RunnerLogMonitor {
         } else { accepted = !(outcome == .unknown && confirmed(job.outcome)) }
         if accepted { job.outcome = outcome; resultSources[id] = source }
         // Prefer the listener's completed timestamp if both listener and worker report completion.
-        job.finishedAt = max(job.finishedAt ?? date, date)
+        job.finishedAt = max(job.finishedAt ?? job.startedAt, date)
         jobs[id] = job
         if changed { events.append(.jobFinished(job, at: date)) }
     }

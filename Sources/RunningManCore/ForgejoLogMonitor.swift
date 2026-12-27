@@ -23,6 +23,9 @@ public actor ForgejoLogMonitor {
     }
     private var cursors: [String: Cursor] = [:]
     private var jobs: [String: RunnerJob] = [:]
+    // Diagnostic files can reach the monitor in either order, even across scans.
+    private var earlyResults: [String: (outcome: JobOutcome, date: Date, trace: Bool)] = [:]
+    private var traceResults: Set<String> = []
     private var tails: [String: String] = [:]
     private var tailBuffers: [String: LogTailBuffer] = [:]
     private let dateFormatter = ISO8601DateFormatter()
@@ -104,6 +107,7 @@ public actor ForgejoLogMonitor {
         }
         tails = tails.filter { runnerIDs.contains($0.key) }
         if jobs.count > 2000 { jobs = Dictionary(uniqueKeysWithValues: jobs.values.sorted { $0.startedAt > $1.startedAt }.prefix(2000).map { ($0.id, $0) }) }
+        traceResults = traceResults.filter { jobs[$0] != nil }
         return LogScanResult(jobs: jobs.values.sorted { $0.startedAt > $1.startedAt }, events: events,
             warnings: Array(Set(warnings)).sorted(), tails: tails)
     }
@@ -133,20 +137,22 @@ public actor ForgejoLogMonitor {
                 jobs[key] = RunnerJob(id: key, runnerID: runner.id, name: "Task \(values[0])",
                     repository: values[1], startedAt: date, outcome: .unknown)
                 events.append(ActivityEvent(date: date, runnerID: runner.id, title: "Forgejo task observed", detail: values[1]))
+                replayResult(key, events: &events)
             }
         }
         if message.containsBytes("received task "), message.containsBytes("triggered by event:"), let values = captures(receivedPattern, in: message) {
             let key = "\(runner.id)::forgejo-task-\(values[0])"
             var job = jobs[key] ?? RunnerJob(id: key, runnerID: runner.id, name: "Task \(values[0])", startedAt: date, outcome: .unknown)
             job.name = String(SecretRedactor.redact(values[1]).prefix(256)); jobs[key] = job
+            replayResult(key, events: &events)
         }
         // The Reporter logs at info level when the server cancels or fails a task;
         // the job then terminates locally. A later trace jobResult line still wins.
         if let rawID = fields["task_id"], message.containsBytes("UpdateTask returned task result "),
            let values = captures(serverResultPattern, in: message) {
             switch values[0] {
-            case "RESULT_CANCELLED": complete(rawID, runner: runner, outcome: .cancelled, at: date, events: &events)
-            case "RESULT_FAILURE": complete(rawID, runner: runner, outcome: .failure, at: date, events: &events)
+            case "RESULT_CANCELLED": complete(rawID, runner: runner, outcome: .cancelled, at: date, trace: false, events: &events)
+            case "RESULT_FAILURE": complete(rawID, runner: runner, outcome: .failure, at: date, trace: false, events: &events)
             default: break
             }
         }
@@ -177,12 +183,35 @@ public actor ForgejoLogMonitor {
     }
     /// Records the activity event only for the first completion, so a later trace result
     /// for the same task, or a rescan after a cursor reset, never repeats it.
-    private func complete(_ rawID: Any, runner: LogRunnerContext, outcome: JobOutcome, at date: Date, events: inout [ActivityEvent]) {
+    private func complete(_ rawID: Any, runner: LogRunnerContext, outcome: JobOutcome, at date: Date, trace: Bool = true, events: inout [ActivityEvent]) {
         let taskID = String(describing: rawID)
         guard taskID.allSatisfy(\.isNumber), !taskID.isEmpty else { return }
         let key = "\(runner.id)::forgejo-task-\(taskID)"
+        guard jobs[key] != nil else {
+            guard taskID.utf8.count <= 128 else { return }
+            if let previous = earlyResults[key] {
+                if previous.date > date || (previous.date == date && previous.trace && !trace) { return }
+            } else if earlyResults.count >= 256, let oldest = earlyResults.min(by: { $0.value.date < $1.value.date }) {
+                earlyResults[oldest.key] = nil
+            }
+            earlyResults[key] = (outcome, date, trace)
+            return
+        }
+        recordResult(key, outcome: outcome, date: date, trace: trace, events: &events)
+    }
+
+    private func replayResult(_ key: String, events: inout [ActivityEvent]) {
+        guard let pending = earlyResults.removeValue(forKey: key) else { return }
+        recordResult(key, outcome: pending.outcome, date: pending.date, trace: pending.trace, events: &events)
+    }
+
+    private func recordResult(_ key: String, outcome: JobOutcome, date: Date, trace: Bool, events: inout [ActivityEvent]) {
         guard var job = jobs[key] else { return }
         let firstCompletion = job.finishedAt == nil
+        if let previous = job.finishedAt {
+            if previous > date || (previous == date && traceResults.contains(key) && !trace) { return }
+        }
+        if trace { traceResults.insert(key) } else { traceResults.remove(key) }
         job.finishedAt = max(job.startedAt, date); job.outcome = outcome; jobs[key] = job
         if firstCompletion { events.append(.jobFinished(job, at: date)) }
     }
