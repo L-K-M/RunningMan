@@ -238,6 +238,49 @@ final class LogMonitorHardeningTests: XCTestCase {
         "[2026-10-16 10:00:01Z INFO JobRunner] Job ID \(precedenceGUID)\n[2026-10-16 10:01:59Z INFO JobRunner] Job result after all job steps finish: \(result)\n"
     }
 
+    func testExplicitCompletionBeforeWorkerIdentitySurvivesAScan() async throws {
+        let runner = try githubRunner("late-worker")
+        let monitor = RunnerLogMonitor()
+        try write(listenerResult("Canceled"), to: diag(runner, "Runner_20261016-100000-utc.log"))
+        let first = await monitor.scan(runners: [runner])
+        XCTAssertTrue(first.jobs.isEmpty)
+        let worker = diag(runner, "Worker_20261016-100001-utc.log")
+        try write(workerResult("Failed"), to: worker)
+        let second = await monitor.scan(runners: [runner])
+        XCTAssertEqual(second.jobs.map(\.outcome), [.cancelled])
+        XCTAssertEqual(second.jobs.first?.finishedAt, ISO8601DateFormatter().date(from: "2026-10-16T10:02:00Z"))
+        XCTAssertEqual(second.events.filter { $0.title.hasPrefix("Job ") }.count, 1)
+        let replay = await monitor.scan(runners: [runner])
+        XCTAssertTrue(replay.events.isEmpty)
+    }
+
+    func testForgejoCompletionDoesNotRegressAcrossLogFiles() async throws {
+        let error = root.appendingPathComponent("forgejo/error.log")
+        let output = root.appendingPathComponent("forgejo/runner.log")
+        let runner = InstalledRunner(name: "forgejo-order", directory: error.deletingLastPathComponent(),
+                                     provider: .forgejo, diagnosticURLs: [output, error])
+        let monitor = ForgejoLogMonitor()
+        try write("""
+        time="2026-10-16T10:05:00Z" level=trace msg="Job succeeded" jobResult=success task_id=91 stage=Complete
+
+        """, to: error)
+        let first = await monitor.scan(runners: [runner])
+        XCTAssertTrue(first.jobs.isEmpty)
+        try write("""
+        time="2026-10-16T10:00:00Z" level=info msg="task 91 repo is example/project https://data.forgejo.test https://forge.example.test/"
+        time="2026-10-16T10:02:00Z" level=info msg="UpdateTask returned task result RESULT_CANCELLED for a task that was in local state RESULT_UNSPECIFIED - beginning local task termination" task_id=91
+
+        """, to: output)
+        let second = await monitor.scan(runners: [runner])
+        XCTAssertEqual(second.jobs.map(\.outcome), [.success])
+        XCTAssertEqual(second.events.filter { $0.title.hasPrefix("Job ") }.map(\.title), ["Job success"])
+        try append("time=\"2026-10-16T10:03:00Z\" level=trace msg=\"Job failed\" jobResult=failure task_id=91 stage=Complete\n", to: output)
+        let late = await monitor.scan(runners: [runner])
+        XCTAssertEqual(late.jobs.map(\.outcome), [.success])
+        XCTAssertEqual(late.jobs.first?.finishedAt, ISO8601DateFormatter().date(from: "2026-10-16T10:05:00Z"))
+        XCTAssertTrue(late.events.isEmpty)
+    }
+
     func testListenerResultWinsOverWorkerResultInEitherOrder() async throws {
         // One scan reads Runner logs before Worker logs, so the listener result is seen first.
         let together = try githubRunner("listener-first")
