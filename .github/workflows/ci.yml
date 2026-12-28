@@ -17,6 +17,9 @@ concurrency:
 
 jobs:
   app:
+    # GitHub has few Mac machines. Only releases and runs started by hand use
+    # them: gh workflow run ci.yml --ref <branch>
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     timeout-minutes: 20
     steps:

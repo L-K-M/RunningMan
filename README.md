@@ -181,7 +181,7 @@ The smoke test opens a clearly labelled synthetic preview workspace and saves te
 open -na dist/RunningMan.app --args --demo
 ~~~
 
-The [architecture notes](docs/architecture.md) describe discovery, service semantics, history and testing. Pull requests run the test suite, build the universal app, check its signature and render the preview UI on a GitHub-hosted Mac. The workflow can also be started manually.
+The [architecture notes](docs/architecture.md) describe discovery, service semantics, history and testing. The CI workflow runs the test suite, builds the universal app, checks its signature and renders the preview UI on a GitHub-hosted Mac. Start it by hand with `gh workflow run ci.yml --ref <branch>`; pull requests skip it because GitHub has few Mac machines.
 
 ## License
 
