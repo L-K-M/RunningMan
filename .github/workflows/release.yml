@@ -94,7 +94,9 @@ jobs:
             echo "::error::CFBundleVersion is '$build_number', expected the commit count $(git rev-list --count HEAD); was the checkout shallow?"
             exit 1
           fi
-          lipo "$app/Contents/MacOS/RunningMan" -verify_arch arm64 x86_64
+          for arch in arm64 x86_64; do
+            lipo "$app/Contents/MacOS/RunningMan" -verify_arch "$arch"
+          done
           test -s "$app/Contents/Resources/AppIcon.icns"
           # The bundled LICENSE must match the tag's, in the app and in the zip users download.
           test -s "$app/Contents/Resources/LICENSE"
