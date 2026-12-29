@@ -46,8 +46,10 @@ jobs:
           unzip -p dist/RunningMan-macos-universal.zip RunningMan.app/Contents/Resources/LICENSE | cmp - LICENSE
       - name: Check architectures
         run: |
-          lipo "dist/RunningMan.app/Contents/MacOS/RunningMan" -verify_arch arm64 x86_64
-          lipo "dist/RunningMan.app/Contents/PlugIns/RunningManWidgets.appex/Contents/MacOS/RunningManWidgets" -verify_arch arm64 x86_64
+          for arch in arm64 x86_64; do
+            lipo "dist/RunningMan.app/Contents/MacOS/RunningMan" -verify_arch "$arch"
+            lipo "dist/RunningMan.app/Contents/PlugIns/RunningManWidgets.appex/Contents/MacOS/RunningManWidgets" -verify_arch "$arch"
+          done
       - name: Check widget registration
         run: |
           widget="$PWD/dist/RunningMan.app/Contents/PlugIns/RunningManWidgets.appex"
